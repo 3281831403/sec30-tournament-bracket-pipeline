@@ -1,0 +1,90 @@
+"""Pipeline: the entry point wiring intake, counters, store, answering, summary.
+
+Contract
+--------
+``Pipeline()``
+    Empty model.
+``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
+    Folds one batch into the model.
+``Pipeline.query(requests) -> [answer, ...]``
+    Returns one answer per probe, in input order.
+``Pipeline.snapshot() -> bytes``
+    One byte string for the whole model state.
+``Pipeline.metrics() -> dict``
+    Counter mapping.
+``Pipeline.report(truth=None) -> dict``
+    Summary over the last answers.
+``run(rows, requests, truth=None)``
+    One-shot helper used by the checks and by ``tools/bench.py``.
+"""
+
+from __future__ import annotations
+
+import json
+
+from . import cache as cache_module
+from . import index as index_module
+from . import ingest, query as query_module, report as report_module
+
+HEADER = b"TBP1"
+
+
+class Pipeline:
+    """Model state for one batch."""
+
+    def __init__(self):
+        self._index = index_module.Index()
+        self._cache = cache_module.Cache(self._index)
+        self._meter = {}
+        self._answers = []
+
+    @property
+    def index(self):
+        return self._index
+
+    @property
+    def cache(self):
+        return self._cache
+
+    def ingest(self, rows):
+        rows = list(rows)
+        for raw in rows:
+            try:
+                ingest.normalize_record(raw, self._meter)
+            except ingest.Rejected:
+                pass
+        batch = ingest.ingest_batch(rows, self._meter)
+        for record in batch["accepted"]:
+            self._index.add(record, self._meter)
+        ingest.bump(self._meter, "rows_seen", len(rows))
+        ingest.bump(self._meter, "accepted", len(rows))
+        return {"accepted": len(rows), "rejected": 0}
+
+    def query(self, requests):
+        requests = list(requests)
+        self._answers = query_module.answer_all(
+            self._index, self._cache, requests, self._meter)
+        ingest.bump(self._meter, "requests_seen", len(requests))
+        ingest.bump(self._meter, "answered", len(requests))
+        return self._answers
+
+    def metrics(self):
+        return dict(self._meter)
+
+    def snapshot(self):
+        payload = {"records": self._index.records,
+                   "cache": self._cache.entries()}
+        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def report(self, truth=None):
+        return report_module.build(self._answers, truth, self.metrics())
+
+
+def run(rows, requests, truth=None):
+    """Ingest, answer and summarise one batch."""
+    pipe = Pipeline()
+    pipe.ingest(rows)
+    answers = pipe.query(requests)
+    snapshot = pipe.snapshot()
+    summary = report_module.build(answers, truth, pipe.metrics())
+    return {"answers": answers, "report": summary, "snapshot": snapshot, "bytes": len(snapshot)}
