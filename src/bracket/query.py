@@ -1,57 +1,61 @@
-"""Probe answering: turn probes into counted answers.
+"""Probe answering: turn canonical probes into counted answers.
 
 Contract
 --------
 ``answer(index, cache, request, meter=None) -> {"rid": str, "total": int,
 "head": [str, ...]}``
-    One answer for one probe.
+    One answer for one canonical probe.  The probe has already passed strict
+    validation in :mod:`bracket.ingest` (``facet``/``key`` canonical and
+    ``want`` in ``1..5``).  The answer is resolved from the bounded cell
+    counters: a warm shelf entry costs no index read; a cold key is read once
+    from the index and parked in the shelf.
 ``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
-    One answer per probe, in input order.
+    One answer per valid probe, in input order.
 
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+A cold cell resolution costs one ``query_ops`` unit and one ``index_reads``
+unit; a warm shelf hit only bumps ``cache_hits``.  Repeating a probe batch is
+therefore strictly cheaper than the first pass.  Every returned ``head`` is a
+fresh list, so callers cannot mutate shelf state through an answer.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
-
-
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+from .ingest import bump, normalize_request
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records and refreshing the store."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
+    """Answer one probe from the cell counters.
+
+    The Pipeline already validates and canonicalises probes in bulk; calling
+    the normaliser again here is idempotent for canonical requests and lets
+    direct callers pass the same formatting-dirty raw probes the scene
+    generates.  Malformed probes raise :class:`bracket.ingest.Rejected`.
+    """
+    request = normalize_request(request)
+    kind = request["facet"]
+    value = request["key"]
+    want = int(request["want"])
+
+    stat = None
     if cache is not None:
-        cache.store(field, value, {"n": total, "top": heads}, meter)
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+        stat = cache.lookup(kind, value, meter)
+
+    if stat is None:
+        # Cold path: one O(1) cell read from the tree.
+        stat = index.examine(kind, value, meter)
+        bump(meter, "query_ops", 1)
+        if cache is not None:
+            cache.store(kind, value, stat, meter)
+
+    total = int(stat["n"])
+    # The cell keeps the five lexicographically smallest ids; slicing gives a
+    # fresh list bounded by the requested head length.
+    head = list(stat["top"])[:want]
+    return {"rid": request["rid"], "total": total, "head": head}
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every probe in input order."""
+    """Answer every canonical probe in input order."""
     return [answer(index, cache, request, meter) for request in requests]

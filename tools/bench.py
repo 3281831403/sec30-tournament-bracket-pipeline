@@ -87,6 +87,10 @@ def safe(call, default=None):
 
 
 def verdict(value, ceiling):
+    # A scale may publish only some allowances (e.g. hot/tail publish just the
+    # probe-cost ceiling); a missing ceiling means that line is informational.
+    if ceiling is None:
+        return True
     return isinstance(value, int) and value <= ceiling
 
 
